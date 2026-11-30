@@ -1,0 +1,30 @@
+import {auth} from './api';
+export class Voice {
+ constructor({onPartial,onFinal,onLevel,onError,onInterrupt}){Object.assign(this,{onPartial,onFinal,onLevel,onError,onInterrupt});this.nodes=new Set();this.active=false;this.generation=0;}
+ async start(code){
+  const r=await fetch('/api/access',{method:'POST',headers:auth(code)});if(!r.ok)throw Error('Invalid access code');
+  this.ctx=new AudioContext();await this.ctx.resume();
+  this.media=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,channelCount:1}});
+  this.ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/api/voice`);
+  await new Promise((resolve,reject)=>{const timeout=setTimeout(()=>reject(Error('Voice connection timed out')),15000);this.ws.onmessage=e=>{const d=JSON.parse(e.data);if(d.type==='session.updated'){this.inputRate=d.input_rate||24000;clearTimeout(timeout);resolve();}else if(d.type==='error'){clearTimeout(timeout);reject(Error(d.message));}};this.ws.onerror=()=>{clearTimeout(timeout);reject(Error('Voice connection failed'));};this.ws.onclose=()=>{clearTimeout(timeout);reject(Error('Voice connection closed'));};});
+  this.active=true;this.partial='';this.waiting=false;this.lastLoud=0;this.talking=false;this.loudFrames=0;this.pre=[];this.sent=0;
+  this.ws.onclose=()=>{if(this.active){this.onError('Voice disconnected. Reconnect or use chat.');this.stop();}};
+  this.ws.onmessage=e=>{const d=JSON.parse(e.data);if(d.type==='transcript.partial'){this.partial=d.text||'';this.onPartial(this.partial);}else if(d.type==='transcript.final'){clearTimeout(this.turnTimer);this.waiting=false;this.talking=false;this.pre=[];this.loudFrames=0;this.partial='';this.onPartial('');if(d.transcript?.trim())this.onFinal(d.transcript);}else if(d.type.endsWith('.delta')){this.partial+=d.delta||'';this.onPartial(this.partial);}else if(d.type.endsWith('.completed')){clearTimeout(this.turnTimer);this.waiting=false;this.partial='';this.onPartial('');if(d.transcript?.trim())this.onFinal(d.transcript);}else if(d.type==='error'||d.type.endsWith('.failed')){this.waiting=false;this.onError(d.message||'Transcription failed');}};
+  this.source=this.ctx.createMediaStreamSource(this.media);this.processor=this.ctx.createScriptProcessor(2048,1,1);this.mute=this.ctx.createGain();this.mute.gain.value=0;
+  this.source.connect(this.processor);this.processor.connect(this.mute);this.mute.connect(this.ctx.destination);
+  this.processor.onaudioprocess=e=>{if(!this.active||this.ws.readyState!==1)return;const input=e.inputBuffer.getChannelData(0);let sum=0;for(const v of input)sum+=v*v;const rms=Math.sqrt(sum/input.length);this.onLevel(rms);const pcm=this.pcm(input,this.ctx.sampleRate);const now=performance.now();const loud=rms>.025;
+   if(this.waiting)return;this.pre.push(pcm);if(this.pre.length>5)this.pre.shift();
+   if(loud){this.loudFrames++;this.lastLoud=now;}else this.loudFrames=0;
+   if(!this.talking&&this.loudFrames>=2){this.talking=true;this.onInterrupt();this.partial='';this.sent=0;for(const p of this.pre)this.append(p);this.pre=[];}
+   else if(this.talking)this.append(pcm);
+   if(this.talking&&now-this.lastLoud>1100&&this.sent>=4800){this.commit();}
+   if(this.talking&&this.sent>=(this.inputRate||24000)*20*2){this.commit();}
+  };
+ }
+ pcm(input,rate){const target=this.inputRate||24000,n=Math.floor(input.length*target/rate),arr=new Int16Array(n);for(let i=0;i<n;i++){let p=i*rate/target,j=Math.floor(p),f=p-j,v=input[j]*(1-f)+(input[Math.min(j+1,input.length-1)]||0)*f;arr[i]=Math.max(-32768,Math.min(32767,v*32767));}return new Uint8Array(arr.buffer);}
+ append(bytes){this.sent+=bytes.length;let str='';for(const x of bytes)str+=String.fromCharCode(x);this.ws.send(JSON.stringify({type:'input_audio_buffer.append',audio:btoa(str)}));}
+ commit(){if(!this.talking||this.waiting)return;this.ws.send(JSON.stringify({type:'input_audio_buffer.commit'}));this.talking=false;this.waiting=true;this.pre=[];this.loudFrames=0;clearTimeout(this.turnTimer);this.turnTimer=setTimeout(()=>{if(this.waiting){this.waiting=false;this.onError("Transcription timed out. Stop voice and reconnect or use chat.");this.stop();}},20000);}
+ interrupt(){window.speechSynthesis?.cancel();this.generation++;this.speechAbort?.abort();for(const n of this.nodes){try{n.stop();}catch{}}this.nodes.clear();this.nextTime=0;}
+ async speak(text,code){if(!this.active||!text)return;this.interrupt();const g=this.generation;const abort=new AbortController();this.speechAbort=abort;let tail=new Uint8Array();try{const r=await fetch('/api/speech',{method:'POST',headers:auth(code),body:JSON.stringify({text}),signal:abort.signal});if(!r.ok){if(g!==this.generation)return;if('speechSynthesis' in window){this.onError('Gemini speech unavailable. Using browser speech fallback.');const utterance=new SpeechSynthesisUtterance(text);utterance.lang='en-US';window.speechSynthesis.speak(utterance);return;}throw Error('Speech service unavailable');}const reader=r.body.getReader();try{while(true){const {done,value}=await reader.read();if(done||g!==this.generation)break;const bytes=new Uint8Array(tail.length+value.length);bytes.set(tail);bytes.set(value,tail.length);const len=bytes.length-bytes.length%2;tail=bytes.slice(len);if(!len)continue;const view=new DataView(bytes.buffer);const buf=this.ctx.createBuffer(1,len/2,24000);const channel=buf.getChannelData(0);for(let i=0;i<channel.length;i++)channel[i]=view.getInt16(i*2,true)/32768;const node=this.ctx.createBufferSource();node.buffer=buf;node.connect(this.ctx.destination);this.nodes.add(node);node.onended=()=>this.nodes.delete(node);const start=Math.max(this.ctx.currentTime+.04,this.nextTime||0);node.start(start);this.nextTime=start+buf.duration;}}finally{reader.releaseLock();}}catch(e){if(e.name!=='AbortError')this.onError(e.message);}}
+ stop(){clearTimeout(this.turnTimer);this.active=false;this.interrupt();this.processor?.disconnect();this.source?.disconnect();this.mute?.disconnect();this.media?.getTracks().forEach(t=>t.stop());this.ws?.close();this.ctx?.close().catch(()=>{});this.onLevel(0);}
+}
